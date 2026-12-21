@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dynamic_attention"
+version = "0.1.0"
+description = "D-MAC / LZA macro-based sequence and KV-cache compression targeting AMD Radeon 780M (gfx1103) via PyTorch ROCm + native SDPA."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+    { name = "dynamic_attention contributors" },
+]
+keywords = [
+    "attention",
+    "kv-cache",
+    "compression",
+    "macros",
+    "rocm",
+    "gfx1103",
+    "sdpa",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# Core compressor is pure-Python with zero heavy dependencies.
+dependencies = []
+
+[project.optional-dependencies]
+# Install PyTorch ROCm for AMD Radeon 780M (gfx1103) separately from the
+# official PyTorch ROCm wheel index (e.g. --index-url https://download.pytorch.org/whl/rocm6.2).
+rocm = [
+    "transformers>=4.45.0",
+    "peft>=0.13.0",
+    "datasets>=3.0.0",
+    "huggingface_hub>=0.25.0",
+]
+train = [
+    "transformers>=4.45.0",
+    "peft>=0.13.0",
+    "datasets>=3.0.0",
+    "huggingface_hub>=0.25.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/fatal-distro-user/dynamic_attention"
+Repository = "https://github.com/fatal-distro-user/dynamic_attention"
+Dataset = "https://huggingface.co/datasets/hiimreaLLYBOREDllm/iloveattention-macros-v1"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["dynamic_attention*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
