@@ -15,7 +15,7 @@
 | Resource | Link |
 |---|---|
 | Code | https://github.com/fatal-distro-user/dynamic_attention |
-| Dataset (`hiimreaLLYBOREDllm`) | https://huggingface.co/datasets/imaquantinizer/iloveattention-macros-v1 |
+| Dataset (`imaquantinizer`) | https://huggingface.co/datasets/imaquantinizer/iloveattention-macros-v1 |
 | LoRA adapter (`imaquantinizer`) | https://huggingface.co/imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct |
 
 Built for **AMD Radeon 780M (`gfx1103`, RDNA 3 UMA)** and **AMD Radeon RX 9060 XT (`gfx1200`, RDNA 4, 16 GB GDDR6)** using **PyTorch ROCm** and **native PyTorch SDPA**.
