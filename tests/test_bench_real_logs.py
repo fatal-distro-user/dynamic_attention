@@ -6,6 +6,8 @@ from pathlib import Path
 _PATH = Path(__file__).resolve().parent.parent / "scripts" / "bench_real_logs.py"
 _spec = importlib.util.spec_from_file_location("bench_real_logs", _PATH)
 brl = importlib.util.module_from_spec(_spec)
+import sys
+sys.modules["bench_real_logs"] = brl
 _spec.loader.exec_module(brl)
 
 
