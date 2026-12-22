@@ -16,13 +16,34 @@
 |---|---|
 | Code | https://github.com/fatal-distro-user/dynamic_attention |
 | Dataset (`imaquantinizer`) | https://huggingface.co/datasets/imaquantinizer/iloveattention-macros-v1 |
-| LoRA adapter (`imaquantinizer`) | https://huggingface.co/imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct |
+| LoRA adapter (`imaquantinizer`, [details](#the-lora-adapter-imaquantinizeriloveattention-lora-phi-35-mini-instruct)) | https://huggingface.co/imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct |
 
 Built for **AMD Radeon 780M (`gfx1103`, RDNA 3 UMA)** and **AMD Radeon RX 9060 XT (`gfx1200`, RDNA 4, 16 GB GDDR6)** using **PyTorch ROCm** and **native PyTorch SDPA**.
 
 ## How it works
 
 Repeated spans are folded into 0-indexed macro tokens with a streaming LZW/BPE-style compressor: the first occurrence becomes `<DEF_k> ... <END_DEF_k>`, every later occurrence becomes `<SYM_k>`. A shorter prompt means a proportionally smaller KV cache and faster prefill. With `experimental_output_fold=True`, generated macro output is streamed back through `decompress_stream` into plain text. Round-trips are lossless.
+
+## The LoRA adapter (`imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct`)
+
+The base model has never seen `<DEF_k>`, `<END_DEF_k>` or `<SYM_k>`, so compression alone isn't enough. The LoRA adapter teaches it to read them.
+
+| | |
+|---|---|
+| Adapter | [`imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct`](https://huggingface.co/imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct) |
+| Base model | [`microsoft/Phi-3.5-mini-instruct`](https://huggingface.co/microsoft/Phi-3.5-mini-instruct) (32 layers, 32 KV heads, full MHA) |
+| Training data | [`imaquantinizer/iloveattention-macros-v1`](https://huggingface.co/datasets/imaquantinizer/iloveattention-macros-v1) (5,000 examples) |
+| Special tokens | 64 macro slots = 192 tokens (`<DEF_k>`, `<END_DEF_k>`, `<SYM_k>`, `k = 0..63`) |
+| Trained | LoRA on the attention/MLP projections (`qkv_proj`, `o_proj`, ...) plus resized `embed_tokens` and `lm_head` |
+| Trainer | `scripts/train_lora.py` (ROCm) or `notebooks/train_colab.ipynb` (CUDA) |
+
+**Why use it:** on the RX 9060 XT benchmarks below, the base model + adapter keeps 100% needle-in-a-haystack recall (8/8) while the KV cache shrinks 94-96% and total latency drops 3.4-4.8x.
+
+**Two things to remember when loading it:**
+1. Load the tokenizer from the adapter repo, not the base model.
+2. Call `model.resize_token_embeddings(len(tokenizer))` before `PeftModel.from_pretrained`.
+
+See [Quickstart](#quickstart-load-the-lora-adapter) for the code. It was trained mostly on synthetic, repetitive data, so expect smaller gains on natural text.
 
 ## Benchmarks — RX 9060 XT (`gfx1200`), real hardware
 
