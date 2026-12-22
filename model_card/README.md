@@ -3,7 +3,7 @@ license: mit
 library_name: peft
 base_model: microsoft/Phi-3.5-mini-instruct
 datasets:
-- hiimreaLLYBOREDllm/iloveattention-macros-v1
+- imaquantinizer/iloveattention-macros-v1
 pipeline_tag: text-generation
 language:
 - en
@@ -23,7 +23,7 @@ tags:
 LoRA adapter for [`microsoft/Phi-3.5-mini-instruct`](https://huggingface.co/microsoft/Phi-3.5-mini-instruct) that teaches the model the macro tokens used by [`dynamic_attention`](https://github.com/fatal-distro-user/dynamic_attention): `<DEF_k>`, `<END_DEF_k>` and `<SYM_k>` (`k = 0..63`). The token embeddings (`embed_tokens`, `lm_head`) are resized and trained, so the **tokenizer from this repo is required**.
 
 - Code: https://github.com/fatal-distro-user/dynamic_attention
-- Dataset: https://huggingface.co/datasets/hiimreaLLYBOREDllm/iloveattention-macros-v1
+- Dataset: https://huggingface.co/datasets/imaquantinizer/iloveattention-macros-v1
 
 ## How it works
 Repeated spans are folded: the first occurrence becomes `<DEF_k> ... <END_DEF_k>`, later occurrences become `<SYM_k>`. This shortens the prompt, so the KV cache shrinks by the same fraction. The adapter lets the model read and answer questions over that compressed form.

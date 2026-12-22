@@ -4,7 +4,7 @@
 
 **Macro-based sequence & KV-cache compression for AMD GPUs — ~94–96% smaller KV cache on repetitive long contexts.**
 
-[![Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-iloveattention--macros--v1-yellow)](https://huggingface.co/datasets/hiimreaLLYBOREDllm/iloveattention-macros-v1)
+[![Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-iloveattention--macros--v1-yellow)](https://huggingface.co/datasets/imaquantinizer/iloveattention-macros-v1)
 [![LoRA](https://img.shields.io/badge/%F0%9F%A4%97%20LoRA-iloveattention--lora--phi--3.5--mini-orange)](https://huggingface.co/imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![ROCm](https://img.shields.io/badge/AMD%20ROCm-gfx1103%20%7C%20gfx1200-red)
@@ -15,7 +15,7 @@
 | Resource | Link |
 |---|---|
 | Code | https://github.com/fatal-distro-user/dynamic_attention |
-| Dataset (`hiimreaLLYBOREDllm`) | https://huggingface.co/datasets/hiimreaLLYBOREDllm/iloveattention-macros-v1 |
+| Dataset (`hiimreaLLYBOREDllm`) | https://huggingface.co/datasets/imaquantinizer/iloveattention-macros-v1 |
 | LoRA adapter (`imaquantinizer`) | https://huggingface.co/imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct |
 
 Built for **AMD Radeon 780M (`gfx1103`, RDNA 3 UMA)** and **AMD Radeon RX 9060 XT (`gfx1200`, RDNA 4, 16 GB GDDR6)** using **PyTorch ROCm** and **native PyTorch SDPA**.
@@ -214,7 +214,7 @@ python3 scripts/check_780m.py --allow-cpu
 python3 scripts/check_9060xt.py --allow-cpu
 ```
 
-## Dataset: `hiimreaLLYBOREDllm/iloveattention-macros-v1`
+## Dataset: `imaquantinizer/iloveattention-macros-v1`
 
 The dataset consists of 5,000 synthetic JSONL examples balanced evenly across three macro-compression tasks:
 
@@ -255,7 +255,7 @@ python3 scripts/train_lora.py --smoke-test
 
 # Full LoRA run from Hugging Face dataset (auto-tuned for detected ROCm GPU)
 python3 scripts/train_lora.py \
-  --dataset-repo hiimreaLLYBOREDllm/iloveattention-macros-v1 \
+  --dataset-repo imaquantinizer/iloveattention-macros-v1 \
   --mode mad \
   --output-dir outputs/phi35-macro-lora
 

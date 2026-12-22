@@ -61,7 +61,7 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/fatal-distro-user/dynamic_attention"
 Repository = "https://github.com/fatal-distro-user/dynamic_attention"
-Dataset = "https://huggingface.co/datasets/hiimreaLLYBOREDllm/iloveattention-macros-v1"
+Dataset = "https://huggingface.co/datasets/imaquantinizer/iloveattention-macros-v1"
 
 [tool.setuptools.packages.find]
 where = ["."]

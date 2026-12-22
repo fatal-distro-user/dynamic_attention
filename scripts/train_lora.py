@@ -11,7 +11,7 @@ pinning across UMA and discrete GDDR6 profiles.
 Examples:
     # Full run (auto-tunes for detected 780M UMA or RX 9060 XT 8 GB / 16 GB GDDR6)
     python3 scripts/train_lora.py \\
-        --dataset-repo hiimreaLLYBOREDllm/iloveattention-macros-v1 \\
+        --dataset-repo imaquantinizer/iloveattention-macros-v1 \\
         --output-dir outputs/phi35_mad_lora
 
     # Fast smoke test (switches to Qwen/Qwen2.5-1.5B-Instruct, 10 steps)
@@ -40,7 +40,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 DEFAULT_MODEL_ID = "microsoft/Phi-3.5-mini-instruct"
 SMOKE_TEST_MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
-DEFAULT_DATASET_REPO = "hiimreaLLYBOREDllm/iloveattention-macros-v1"
+DEFAULT_DATASET_REPO = "imaquantinizer/iloveattention-macros-v1"
 DEFAULT_NAMESPACE = "apply.iloveattention.true"
 DEFAULT_LORA_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj"]
 DEFAULT_MODULES_TO_SAVE = ["embed_tokens", "lm_head"]

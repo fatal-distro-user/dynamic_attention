@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the `hiimreaLLYBOREDllm/iloveattention-macros-v1` text dataset.
+"""Build the `imaquantinizer/iloveattention-macros-v1` text dataset.
 
 Generates balanced JSONL examples across three macro-compression tasks:
   1. `macro_dereferencing`: expanding `<SYM_k>` macros, counting macro occurrences,
@@ -33,7 +33,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from dynamic_attention.compressor import compress, decompress  # noqa: E402
 
-DATASET_REPO_ID = "hiimreaLLYBOREDllm/iloveattention-macros-v1"
+DATASET_REPO_ID = "imaquantinizer/iloveattention-macros-v1"
 TASK_TYPES = (
     "macro_dereferencing",
     "needle_in_haystack",
