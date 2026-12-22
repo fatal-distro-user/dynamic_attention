@@ -1,6 +1,6 @@
 # `dynamic_attention`
 
-Macro-based sequence and KV-cache compression (D-MAC / LZA style) built specifically for **AMD Radeon 780M (`gfx1103`)** using **PyTorch ROCm** and **native PyTorch SDPA**.
+Macro-based sequence and KV-cache compression (D-MAC / LZA style) built specifically for **AMD Radeon 780M (`gfx1103`, RDNA 3 UMA)** and **AMD Radeon RX 9060 XT (`gfx1200`, RDNA 4 / Navi 44, discrete GDDR6 8 GB / 16 GB)** using **PyTorch ROCm** and **native PyTorch SDPA**.
 
 ## Architecture Overview
 
@@ -29,11 +29,17 @@ When `experimental_output_fold=True` is passed to `da.apply(...)`, the patched m
 
 ## Strict v1 Hardware & Runtime Scope
 
-`dynamic_attention` v1 (`TARGET_ARCH = "gfx1103"`) targets **AMD Radeon 780M (`gfx1103`)** via **PyTorch ROCm + native `sdpa` (`attn_implementation="sdpa"`) ONLY**.
+`dynamic_attention` v1 targets **AMD Radeon 780M (`gfx1103`)** and **AMD Radeon RX 9060 XT (`gfx1200`)** via **PyTorch ROCm + native `sdpa` (`attn_implementation="sdpa"`) ONLY**. `TARGET_ARCH = "gfx1103"` is preserved at the top of `dynamic_attention/__init__.py` for backwards compatibility alongside `SUPPORTED_ARCHS = ("gfx1103", "gfx1200")`.
+
+| GPU | Target (`gcnArchName`) | Architecture / Die | Memory | ROCm Version | Default Batch / Accum | Default Max Seq Len | `pin_memory` |
+|---|---|---|---|---|---|---|---|
+| **AMD Radeon 780M** | `gfx1103` | RDNA 3 (Phoenix / Hawk Point) | UMA (shared host RAM) | ROCm 6.2+ | `1` / `16` | `1024` | `False` |
+| **AMD Radeon RX 9060 XT (8 GB)** | `gfx1200` | RDNA 4 (Navi 44) | 8 GB discrete GDDR6 | ROCm 7.0.2+ | `1` / `16` | `1024` | `True` |
+| **AMD Radeon RX 9060 XT (16 GB)** | `gfx1200` | RDNA 4 (Navi 44) | 16 GB discrete GDDR6 | ROCm 7.0.2+ (7.2+ recommended) | `2` / `8` | `2048` | `True` |
 
 Explicitly out of scope in v1:
 
-- No NVIDIA CUDA dependencies or CUDA fallbacks (HIP device checks are strictly gated on `torch.version.hip is not None` and `gfx1103` `gcnArchName`).
+- No NVIDIA CUDA dependencies or CUDA fallbacks (HIP device checks are strictly gated on `torch.version.hip is not None` and `gfx1103` / `gfx1200` `gcnArchName`).
 - No Intel XPU support.
 - No `flash_attn` dependency or fallback.
 - No kernel-stacking or wrapping on top of other attention kernels.
@@ -47,11 +53,15 @@ Install the pure-Python core package:
 pip install -e .
 ```
 
-For AMD Radeon 780M (`gfx1103`) training and benchmarking, install **PyTorch ROCm** from the official PyTorch ROCm wheel index, then install the optional extras:
+For AMD Radeon 780M (`gfx1103`) or AMD Radeon RX 9060 XT (`gfx1200`) training and benchmarking, install **PyTorch ROCm** from the official PyTorch ROCm wheel index matching your GPU/ROCm stack, then install the optional extras:
 
 ```bash
-# 1. Install PyTorch ROCm (example for ROCm 6.2; match your host ROCm version)
+# 1a. AMD Radeon 780M (gfx1103, RDNA 3 UMA) — ROCm 6.2+
 pip install torch --index-url https://download.pytorch.org/whl/rocm6.2
+
+# 1b. AMD Radeon RX 9060 XT (gfx1200, RDNA 4 / Navi 44) — ROCm 7.0.2+
+#     (ROCm 7.2+ recommended for full 16 GB VRAM stability)
+pip install torch --index-url https://download.pytorch.org/whl/rocm7.2
 
 # 2. Install dynamic_attention with ROCm/training/dev extras
 pip install -e ".[rocm,dev]"
@@ -62,8 +72,14 @@ pip install -e ".[rocm,dev]"
 ```python
 import dynamic_attention as da
 
-# Verify v1 target architecture
+# Verify target architecture exports (TARGET_ARCH preserved for backwards compatibility)
 assert da.TARGET_ARCH == "gfx1103"
+assert da.SUPPORTED_ARCHS == ("gfx1103", "gfx1200")
+
+# Inspect hardware tuning profiles (including 8 GB vs 16 GB RX 9060 XT differentiation)
+profile_16gb = da.get_arch_profile("gfx1200", total_memory_gb=16.0)
+profile_8gb = da.get_arch_profile("gfx1200", total_memory_gb=8.0)
+has_9060xt = da.is_target_arch_available("gfx1200")
 
 # Attach dynamic_attention (native SDPA, no kernel-stacking)
 model = da.apply(
@@ -71,6 +87,7 @@ model = da.apply(
     mode="mad",
     experimental_output_fold=False,
     namespace="apply.iloveattention.true",
+    target_arch="gfx1200" if has_9060xt else da.TARGET_ARCH,
 )
 ```
 
@@ -90,20 +107,27 @@ streamed = "".join(da.decompress_stream(chunks))
 special_tokens = da.get_special_tokens(max_macros=64)
 ```
 
-## One-Line Radeon 780M Verification
+## One-Line ROCm Verification (Radeon 780M & RX 9060 XT)
 
-Run the self-contained smoke check locally on your Radeon 780M machine (no model downloads required):
+Run the self-contained smoke check locally (no model downloads required):
 
 ```bash
-python scripts/check_780m.py
+# Auto-detect supported AMD ROCm GPU (780M gfx1103 or RX 9060 XT gfx1200)
+python3 scripts/check_780m.py
+
+# Dedicated AMD Radeon RX 9060 XT (gfx1200) check
+python3 scripts/check_9060xt.py
+# Equivalent explicit architecture flag:
+python3 scripts/check_780m.py --arch gfx1200
 ```
 
-This verifies `TARGET_ARCH == "gfx1103"`, PyTorch ROCm (`torch.version.hip`) and `gfx1103` device detection, HIP/UMA + host memory reporting, and a native `scaled_dot_product_attention` forward pass with `da.apply(...)` plus `compress`/`decompress`/`experimental_output_fold`.
+This verifies `TARGET_ARCH == "gfx1103"` and `SUPPORTED_ARCHS`, PyTorch ROCm (`torch.version.hip`) and `gfx1103` / `gfx1200` device detection (explicitly rejecting NVIDIA CUDA), HIP UMA / GDDR6 VRAM + host memory reporting, and a native `scaled_dot_product_attention` forward pass with `da.apply(...)` plus `compress`/`decompress`/`experimental_output_fold`.
 
-For CPU-only CI or development hosts without a Radeon 780M GPU:
+For CPU-only CI or development hosts without an AMD ROCm GPU:
 
 ```bash
-python scripts/check_780m.py --allow-cpu
+python3 scripts/check_780m.py --allow-cpu
+python3 scripts/check_9060xt.py --allow-cpu
 ```
 
 ## Dataset: `hiimreaLLYBOREDllm/iloveattention-macros-v1`
@@ -118,41 +142,43 @@ Generate the dataset locally and verify lossless decompression on every row:
 
 ```bash
 # Full 5,000-example dataset
-python scripts/build_text_dataset.py \
+python3 scripts/build_text_dataset.py \
   --num-examples 5000 \
   --output data/iloveattention_macros_v1.jsonl \
   --verify
 
 # Fast 50-example CPU smoke generation
-python scripts/build_text_dataset.py \
+python3 scripts/build_text_dataset.py \
   --num-examples 50 \
   --output data/smoke_50.jsonl \
   --verify
 ```
 
-## LoRA Fine-Tuning on Radeon 780M (`scripts/train_lora.py`)
+## LoRA Fine-Tuning on Radeon 780M & RX 9060 XT (`scripts/train_lora.py`)
 
-`scripts/train_lora.py` uses `transformers` + `peft` tuned for low-VRAM / UMA AMD Radeon 780M (`gfx1103`) with native SDPA (`attn_implementation="sdpa"`), gradient checkpointing, small micro-batch size with gradient accumulation, and `bf16` support.
+`scripts/train_lora.py` uses `transformers` + `peft` with native SDPA (`attn_implementation="sdpa"`), gradient checkpointing, `bf16` mixed precision, and automatic 3-tier hardware profile tuning:
 
+- **Radeon 780M (`gfx1103`, UMA)**: `batch_size=1`, `grad_accum=16`, `max_seq_length=1024`, `dataloader_pin_memory=False`, `dataloader_num_workers=0`, default `output_dir=outputs/lora_780m`.
+- **Radeon RX 9060 XT 8 GB (`gfx1200`, `< 10 GiB` GDDR6)**: `batch_size=1`, `grad_accum=16`, `max_seq_length=1024`, `dataloader_pin_memory=True`, `dataloader_num_workers=2`, default `output_dir=outputs/lora_9060xt` (with VRAM advisory).
+- **Radeon RX 9060 XT 16 GB (`gfx1200`, `>= 10 GiB` GDDR6)**: `batch_size=2`, `grad_accum=8`, `max_seq_length=2048`, `dataloader_pin_memory=True`, `dataloader_num_workers=2`, default `output_dir=outputs/lora_9060xt`.
 - **Default model**: `microsoft/Phi-3.5-mini-instruct` (full MHA for maximum KV-cache compression impact).
-- **Smoke-test model (`--smoke-test`)**: `Qwen/Qwen2.5-1.5B-Instruct` with minimal steps and subset size for quick 780M validation.
-- Registers `<DEF_k>`, `<END_DEF_k>`, and `<SYM_k>` via `get_special_tokens(...)`, resizes token embeddings, applies `da.apply(...)`, and trains LoRA on `q_proj`, `k_proj`, `v_proj`, `o_proj` plus `embed_tokens` and `lm_head`.
+- **Smoke-test model (`--smoke-test`)**: `Qwen/Qwen2.5-1.5B-Instruct` with minimal steps (`max_steps=10`, `max_samples=32`, `max_seq_length=512`) for quick validation.
+- Registers `<DEF_k>`, `<END_DEF_k>`, and `<SYM_k>` via `get_special_tokens(...)`, resizes token embeddings, applies `da.apply(...)`, and trains LoRA on `q_proj`, `k_proj`, `v_proj`, `o_proj` (auto-adapting to `qkv_proj` on Phi-3.5) plus `embed_tokens` and `lm_head`.
 
 ```bash
-# Fast 780M smoke test (Qwen/Qwen2.5-1.5B-Instruct)
-python scripts/train_lora.py --smoke-test
+# Fast smoke test (auto-detects 780M or RX 9060 XT)
+python3 scripts/train_lora.py --smoke-test
 
-# Full LoRA run from Hugging Face dataset (microsoft/Phi-3.5-mini-instruct)
-python scripts/train_lora.py \
+# Full LoRA run from Hugging Face dataset (auto-tuned for detected ROCm GPU)
+python3 scripts/train_lora.py \
   --dataset-repo hiimreaLLYBOREDllm/iloveattention-macros-v1 \
   --mode mad \
   --output-dir outputs/phi35-macro-lora
 
-# Or train from a locally generated JSONL file
-python scripts/train_lora.py \
-  --dataset-path data/iloveattention_macros_v1.jsonl \
-  --mode mad \
-  --output-dir outputs/phi35-macro-lora
+# Force a specific RX 9060 XT profile or preview config offline with --dry-run
+python3 scripts/train_lora.py --dry-run --profile gfx1200-16gb
+python3 scripts/train_lora.py --dry-run --profile gfx1200-8gb
+python3 scripts/train_lora.py --arch gfx1200 --dataset-path data/iloveattention_macros_v1.jsonl --mode mad
 ```
 
 ## Benchmarking (`scripts/bench.py`)
@@ -164,11 +190,14 @@ python scripts/train_lora.py \
 - Needle-in-a-haystack `ERROR` recall accuracy
 
 ```bash
-# Benchmark with a Hugging Face model on Radeon 780M
-python scripts/bench.py --model microsoft/Phi-3.5-mini-instruct
+# Benchmark with a Hugging Face model on Radeon 780M (gfx1103) or RX 9060 XT (gfx1200)
+python3 scripts/bench.py --model microsoft/Phi-3.5-mini-instruct
+
+# Require specifically RX 9060 XT (gfx1200)
+python3 scripts/bench.py --arch gfx1200 --model microsoft/Phi-3.5-mini-instruct
 
 # Fast synthetic CPU smoke benchmark (no model download)
-python scripts/bench.py --synthetic
+python3 scripts/bench.py --synthetic
 ```
 
 ## Running Tests

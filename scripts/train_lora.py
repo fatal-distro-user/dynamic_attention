@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""LoRA fine-tuning script for dynamic_attention on AMD Radeon 780M (gfx1103).
+"""LoRA fine-tuning script for dynamic_attention on AMD ROCm GPUs (780M gfx1103 & RX 9060 XT gfx1200).
 
-Strictly targets AMD Radeon 780M (gfx1103) via PyTorch ROCm and native PyTorch
-SDPA (``attn_implementation="sdpa"``). Tuned for low-VRAM / Unified Memory
-Architecture (UMA) systems with gradient checkpointing, small micro-batches,
-gradient accumulation, and bf16 mixed precision.
+Strictly targets AMD Radeon 780M (``gfx1103``, RDNA 3 UMA) and AMD Radeon RX
+9060 XT (``gfx1200``, RDNA 4 / Navi 44 discrete GDDR6 8 GB / 16 GB) via
+PyTorch ROCm and native PyTorch SDPA (``attn_implementation="sdpa"``).
+Automatically selects hardware-appropriate defaults for batch size, gradient
+accumulation, sequence length, gradient checkpointing, and DataLoader page
+pinning across UMA and discrete GDDR6 profiles.
 
 Examples:
-    # Full run (default: microsoft/Phi-3.5-mini-instruct, full MHA)
+    # Full run (auto-tunes for detected 780M UMA or RX 9060 XT 8 GB / 16 GB GDDR6)
     python3 scripts/train_lora.py \\
         --dataset-repo hiimreaLLYBOREDllm/iloveattention-macros-v1 \\
         --output-dir outputs/phi35_mad_lora
 
-    # Fast 780M smoke test (switches to Qwen/Qwen2.5-1.5B-Instruct, 10 steps)
+    # Fast smoke test (switches to Qwen/Qwen2.5-1.5B-Instruct, 10 steps)
     python3 scripts/train_lora.py --smoke-test --dataset-path data/iloveattention_macros_v1.jsonl
+
+    # Dry-run inspection of RX 9060 XT 16 GB profile (CPU-safe, no GPU required)
+    python3 scripts/train_lora.py --dry-run --profile gfx1200-16gb
 """
 
 from __future__ import annotations
@@ -40,39 +45,159 @@ DEFAULT_NAMESPACE = "apply.iloveattention.true"
 DEFAULT_LORA_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj"]
 DEFAULT_MODULES_TO_SAVE = ["embed_tokens", "lm_head"]
 EXPECTED_TARGET_ARCH = "gfx1103"
+SUPPORTED_ARCHS: tuple[str, ...] = ("gfx1103", "gfx1200")
+
+PROFILE_CLI_CHOICES: tuple[str, ...] = (
+    "auto",
+    "gfx1103",
+    "780m",
+    "gfx1200",
+    "9060xt",
+    "gfx1200-8gb",
+    "9060xt-8gb",
+    "gfx1200-16gb",
+    "9060xt-16gb",
+)
+
+_PROFILE_ALIASES: dict[str, str] = {
+    "auto": "auto",
+    "gfx1103": "gfx1103",
+    "780m": "gfx1103",
+    "gfx1200": "gfx1200_16gb",
+    "9060xt": "gfx1200_16gb",
+    "gfx1200-8gb": "gfx1200_8gb",
+    "gfx1200_8gb": "gfx1200_8gb",
+    "9060xt-8gb": "gfx1200_8gb",
+    "gfx1200-16gb": "gfx1200_16gb",
+    "gfx1200_16gb": "gfx1200_16gb",
+    "9060xt-16gb": "gfx1200_16gb",
+}
 
 
 @dataclass
 class DeviceInfo:
-    """Resolved execution device metadata for ROCm gfx1103 validation."""
+    """Resolved execution device metadata for ROCm gfx1103 / gfx1200 validation."""
 
     device_str: str
     is_rocm: bool
     hip_version: str | None
     device_name: str
     gcn_arch: str | None
+    matched_arch: str | None = None
+    total_memory_bytes: int | None = None
+    vram_gb: float | None = None
+    profile_name: str | None = None
 
 
-def detect_rocm_780m(
+def select_hardware_profile(
+    matched_arch: str | None,
+    total_memory_bytes: int | None = None,
+    requested_profile: str = "auto",
+) -> dict[str, Any]:
+    """Select concrete LoRA training hyperparameters for 780M UMA vs RX 9060 XT 8 GB / 16 GB.
+
+    Consumes :func:`dynamic_attention.get_arch_profile` as the canonical source
+    of hardware profile metadata so package and training defaults never drift.
+    """
+    import dynamic_attention as da
+
+    vram_16gb_min_gib = float(getattr(da, "RX_9060_XT_16GB_MIN_GIB", 10.0))
+    norm_req = (requested_profile or "auto").strip().lower()
+    if norm_req not in _PROFILE_ALIASES:
+        raise ValueError(
+            f"Unsupported hardware profile {requested_profile!r}. "
+            f"Valid choices: {', '.join(PROFILE_CLI_CHOICES)}."
+        )
+
+    canonical_req = _PROFILE_ALIASES[norm_req]
+    parsed_mem_bytes = da._parse_positive_memory_bytes(total_memory_bytes)
+    exact_vram_gb = (parsed_mem_bytes / (1024 ** 3)) if parsed_mem_bytes is not None else None
+
+    if canonical_req != "auto":
+        profile_key = canonical_req
+    elif matched_arch == "gfx1200":
+        if exact_vram_gb is not None and exact_vram_gb < vram_16gb_min_gib:
+            profile_key = "gfx1200_8gb"
+        else:
+            profile_key = "gfx1200_16gb"
+    else:
+        profile_key = "gfx1103"
+
+    if profile_key == "gfx1200_8gb":
+        base = da.get_arch_profile("gfx1200", total_memory_gb=8.0)
+        dataloader_num_workers = 2
+        default_output_dir = "outputs/lora_9060xt"
+        vram_advisory: str | None = (
+            "RX 9060 XT 8 GB GDDR6 profile active (< 10.0 GiB VRAM detected or requested): "
+            "using conservative batch_size=1, grad_accum=16, max_seq_length=1024. "
+            "If running on a 16 GB RX 9060 XT capped near 8 GiB, upgrade to ROCm 7.2+; "
+            "on a physical 8 GB card, pass --model Qwen/Qwen2.5-1.5B-Instruct if 3.8B Phi-3.5 OOMs."
+        )
+    elif profile_key == "gfx1200_16gb":
+        base = da.get_arch_profile("gfx1200", total_memory_gb=16.0)
+        dataloader_num_workers = 2
+        default_output_dir = "outputs/lora_9060xt"
+        vram_advisory = None
+    else:
+        base = da.get_arch_profile("gfx1103")
+        dataloader_num_workers = 0
+        default_output_dir = "outputs/lora_780m"
+        vram_advisory = None
+
+    return {
+        "profile_name": profile_key,
+        "arch": base["arch"],
+        "name": base["name"],
+        "family": base["family"],
+        "codename": base.get("codename"),
+        "memory_type": base["memory_type"],
+        "memory_variant": base.get("memory_variant", base["memory_type"]),
+        "precision": base["recommended_precision"],
+        "batch_size": int(base["recommended_batch_size"]),
+        "grad_accum": int(base["recommended_grad_accum"]),
+        "max_seq_length": int(base["recommended_max_seq_length"]),
+        "gradient_checkpointing": bool(base["gradient_checkpointing"]),
+        "dataloader_pin_memory": bool(base["dataloader_pin_memory"]),
+        "dataloader_num_workers": dataloader_num_workers,
+        "output_dir": default_output_dir,
+        "min_rocm_note": base.get("min_rocm_note"),
+        "vram_advisory": vram_advisory,
+    }
+
+
+def detect_rocm_device(
     torch_mod: Any,
     device_index: int = 0,
     allow_cpu: bool = False,
+    expected_arch: str = "auto",
 ) -> DeviceInfo:
-    """Validate AMD Radeon 780M (gfx1103) via PyTorch ROCm.
+    """Validate AMD Radeon 780M (gfx1103) or RX 9060 XT (gfx1200) via PyTorch ROCm.
 
     On PyTorch ROCm, HIP devices are exposed through the ``torch.cuda``
-    compatibility namespace ONLY when ``torch.version.hip is not None``.
-    Non-ROCm GPU runtimes (``torch.version.hip is None``) are explicitly
-    rejected rather than fallen back to.
+    compatibility namespace ONLY when ``torch.version.hip`` is a non-empty
+    string. Non-ROCm GPU runtimes (NVIDIA CUDA where ``torch.version.hip`` is
+    absent or empty) are explicitly rejected even when ``allow_cpu=True``.
     """
-    hip_version = getattr(torch_mod.version, "hip", None)
+    import dynamic_attention as da
+
+    supported = tuple(getattr(da, "SUPPORTED_ARCHS", SUPPORTED_ARCHS))
+    norm_expected = expected_arch.strip().lower() if isinstance(expected_arch, str) else ""
+    if norm_expected not in ("auto", *supported):
+        raise ValueError(
+            f"Unsupported expected_arch {expected_arch!r}. "
+            f"Expected 'auto' or one of {', '.join(supported)}."
+        )
+    allowed_archs = supported if norm_expected == "auto" else (norm_expected,)
+
+    hip_version = da._get_hip_version(torch_mod)
 
     if hip_version is None:
-        if torch_mod.cuda.is_available():
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None and cuda_mod.is_available():
             raise RuntimeError(
                 "Unsupported non-ROCm GPU runtime detected (torch.version.hip is None). "
-                "dynamic_attention v1 strictly targets AMD Radeon 780M (gfx1103) via "
-                "PyTorch ROCm + native SDPA; NVIDIA CUDA is not supported."
+                "dynamic_attention strictly targets AMD Radeon 780M (gfx1103) and AMD Radeon "
+                "RX 9060 XT (gfx1200) via PyTorch ROCm + native SDPA; NVIDIA CUDA is not supported."
             )
         if allow_cpu:
             return DeviceInfo(
@@ -81,29 +206,37 @@ def detect_rocm_780m(
                 hip_version=None,
                 device_name="CPU (--allow-cpu override)",
                 gcn_arch=None,
+                matched_arch=None,
+                total_memory_bytes=None,
+                vram_gb=None,
+                profile_name="gfx1103",
             )
         raise RuntimeError(
             "PyTorch ROCm is not available (torch.version.hip is None) and no "
-            "gfx1103 HIP device was detected. Install PyTorch for ROCm targeting "
-            "AMD Radeon 780M (gfx1103), or pass --allow-cpu for CPU-only testing."
+            "gfx1103/gfx1200 HIP device was detected. Install PyTorch for ROCm targeting "
+            "AMD Radeon 780M (gfx1103) or RX 9060 XT (gfx1200), or pass --allow-cpu for CPU-only testing."
         )
 
-    # Strictly gated on torch.version.hip is not None: access HIP device via ROCm layer.
+    # Strictly gated on verified non-empty torch.version.hip: access HIP device via ROCm layer.
     if not torch_mod.cuda.is_available():
         if allow_cpu:
             return DeviceInfo(
                 device_str="cpu",
                 is_rocm=False,
-                hip_version=str(hip_version),
+                hip_version=hip_version,
                 device_name="CPU (ROCm build, no HIP device visible; --allow-cpu)",
                 gcn_arch=None,
+                matched_arch=None,
+                total_memory_bytes=None,
+                vram_gb=None,
+                profile_name="gfx1103",
             )
         raise RuntimeError(
             f"PyTorch ROCm {hip_version} detected, but no HIP GPU device is available. "
-            "Verify /dev/kfd permissions and ROCm driver visibility for gfx1103."
+            "Verify /dev/kfd permissions and ROCm driver visibility for gfx1103 / gfx1200."
         )
 
-    device_count = torch_mod.cuda.device_count()
+    device_count = int(torch_mod.cuda.device_count())
     if device_index < 0 or device_index >= device_count:
         raise RuntimeError(
             f"Requested HIP device index {device_index} is out of range "
@@ -113,21 +246,77 @@ def detect_rocm_780m(
     props = torch_mod.cuda.get_device_properties(device_index)
     device_name = str(getattr(props, "name", "unknown"))
     gcn_arch = str(getattr(props, "gcnArchName", ""))
+    matched_arch = da.match_supported_arch(gcn_arch)
 
-    if EXPECTED_TARGET_ARCH not in gcn_arch.lower():
+    if matched_arch not in allowed_archs:
+        expected_desc = " or ".join(allowed_archs)
         raise RuntimeError(
             f"Detected ROCm GPU '{device_name}' with gcnArchName='{gcn_arch}', "
-            f"which does not match required v1 target '{EXPECTED_TARGET_ARCH}' "
-            "(AMD Radeon 780M)."
+            f"which does not match required target '{expected_desc}' "
+            "(supported: AMD Radeon 780M gfx1103, AMD Radeon RX 9060 XT gfx1200)."
         )
+
+    total_memory_bytes = da._parse_positive_memory_bytes(getattr(props, "total_memory", None))
+    try:
+        _, total_b = torch_mod.cuda.mem_get_info(device_index)
+        parsed_total_b = da._parse_positive_memory_bytes(total_b)
+        if parsed_total_b is not None:
+            total_memory_bytes = parsed_total_b
+    except Exception:
+        pass
+
+    vram_gb = round(total_memory_bytes / (1024 ** 3), 2) if total_memory_bytes is not None else None
+    profile = select_hardware_profile(matched_arch, total_memory_bytes=total_memory_bytes)
 
     return DeviceInfo(
         device_str=f"cuda:{device_index}",
         is_rocm=True,
-        hip_version=str(hip_version),
+        hip_version=hip_version,
         device_name=device_name,
         gcn_arch=gcn_arch,
+        matched_arch=matched_arch,
+        total_memory_bytes=total_memory_bytes,
+        vram_gb=vram_gb,
+        profile_name=profile["profile_name"],
     )
+
+
+# Backwards-compatible alias for existing callers and tests.
+detect_rocm_780m = detect_rocm_device
+
+
+def probe_device_for_dry_run(
+    device_index: int = 0,
+    expected_arch: str = "auto",
+) -> DeviceInfo | None:
+    """Best-effort CPU-safe ROCm probe used by ``--dry-run`` when ``--profile auto``.
+
+    Never touches non-ROCm NVIDIA CUDA and returns ``None`` cleanly when
+    PyTorch is missing or no matching ROCm HIP device is visible.
+    """
+    import dynamic_attention as da
+
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    hip_version = da._get_hip_version(torch)
+    if hip_version is None:
+        return None
+    hip_backend = getattr(torch, "cuda", None)
+    if hip_backend is None or not hip_backend.is_available():
+        return None
+
+    try:
+        return detect_rocm_device(
+            torch,
+            device_index=device_index,
+            allow_cpu=True,
+            expected_arch=expected_arch,
+        )
+    except (RuntimeError, ValueError):
+        return None
 
 
 def resolve_lora_target_modules(model: Any, requested: list[str]) -> list[str]:
@@ -312,7 +501,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "LoRA fine-tuning for dynamic_attention on AMD Radeon 780M (gfx1103) "
-            "using PyTorch ROCm + native SDPA."
+            "and AMD Radeon RX 9060 XT (gfx1200) using PyTorch ROCm + native SDPA."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -331,7 +520,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--smoke-test",
         action="store_true",
         help=(
-            f"Fast 780M validation run: defaults model to '{SMOKE_TEST_MODEL_ID}', "
+            f"Fast ROCm validation run: defaults model to '{SMOKE_TEST_MODEL_ID}', "
             "caps dataset to 32 examples, max_seq_length=512, max_steps=10."
         ),
     )
@@ -400,7 +589,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-seq-length",
         type=int,
         default=None,
-        help="Maximum tokenized sequence length (default: 1024, or 512 in --smoke-test).",
+        help=(
+            "Maximum tokenized sequence length (auto-tuned per hardware profile: "
+            "1024 on 780M/9060 XT 8 GB, 2048 on 9060 XT 16 GB, or 512 in --smoke-test)."
+        ),
     )
 
     lora_group = parser.add_argument_group("LoRA Configuration")
@@ -417,19 +609,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    train_group = parser.add_argument_group("780M UMA Training Hyperparameters")
+    train_group = parser.add_argument_group("ROCm Training Hyperparameters (Auto-Tuned per GPU Profile)")
     train_group.add_argument(
         "--output-dir",
         type=str,
-        default="outputs/lora_780m",
-        help="Directory to write LoRA adapter weights, tokenizer, and run metadata.",
+        default=None,
+        help=(
+            "Directory to write LoRA adapter weights, tokenizer, and run metadata "
+            "(defaults to outputs/lora_780m on gfx1103/CPU or outputs/lora_9060xt on gfx1200)."
+        ),
     )
     train_group.add_argument(
         "--precision",
         type=str,
         choices=["bf16", "fp16", "fp32"],
         default="bf16",
-        help="Model & compute precision (bf16 recommended on RDNA3 gfx1103).",
+        help="Model & compute precision (bf16 recommended on RDNA 3 gfx1103 and RDNA 4 gfx1200).",
     )
     train_group.add_argument("--epochs", type=float, default=1.0, help="Number of training epochs.")
     train_group.add_argument(
@@ -438,12 +633,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override total optimizer steps (-1 uses --epochs; --smoke-test defaults to 10).",
     )
-    train_group.add_argument("--batch-size", type=int, default=1, help="Per-device micro-batch size (UMA-friendly default: 1).")
+    train_group.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help=(
+            "Per-device micro-batch size (auto-tuned per hardware profile: "
+            "1 on 780M/9060 XT 8 GB, 2 on 9060 XT 16 GB)."
+        ),
+    )
     train_group.add_argument(
         "--grad-accum",
         type=int,
         default=None,
-        help="Gradient accumulation steps (default: 16, or 4 in --smoke-test).",
+        help=(
+            "Gradient accumulation steps (auto-tuned per hardware profile: "
+            "16 on 780M/9060 XT 8 GB, 8 on 9060 XT 16 GB, or 4 in --smoke-test)."
+        ),
     )
     train_group.add_argument("--lr", type=float, default=2e-4, help="Peak AdamW learning rate.")
     train_group.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay.")
@@ -453,16 +659,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
     train_group.add_argument(
         "--no-gradient-checkpointing",
         action="store_true",
-        help="Disable gradient checkpointing (not recommended on 780M UMA).",
+        help="Disable gradient checkpointing (not recommended on 780M UMA or 8 GB RX 9060 XT).",
+    )
+    train_group.add_argument(
+        "--dataloader-pin-memory",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override DataLoader pin_memory (auto-tuned: False on 780M UMA, "
+            "True on discrete GDDR6 RX 9060 XT; forced False on CPU)."
+        ),
+    )
+    train_group.add_argument(
+        "--dataloader-num-workers",
+        type=int,
+        default=None,
+        help=(
+            "Override DataLoader worker count (auto-tuned: 0 on 780M UMA / smoke-test / CPU, "
+            "2 on discrete GDDR6 RX 9060 XT)."
+        ),
     )
     train_group.add_argument("--seed", type=int, default=42, help="Random seed.")
 
     hw_group = parser.add_argument_group("Hardware & Diagnostics")
+    hw_group.add_argument(
+        "--arch",
+        type=str,
+        choices=["auto", *SUPPORTED_ARCHS],
+        default="auto",
+        help="Required AMD ROCm target architecture ('auto' accepts gfx1103 or gfx1200).",
+    )
+    hw_group.add_argument(
+        "--profile",
+        type=str,
+        choices=list(PROFILE_CLI_CHOICES),
+        default="auto",
+        help=(
+            "Hardware hyperparameter profile ('auto' selects from detected ROCm GPU/VRAM, "
+            "or force gfx1103 / gfx1200-8gb / gfx1200-16gb explicitly)."
+        ),
+    )
     hw_group.add_argument("--device-index", type=int, default=0, help="ROCm HIP device index.")
     hw_group.add_argument(
         "--allow-cpu",
         action="store_true",
-        help="Allow CPU fallback for CI/devbox dry validation when gfx1103 ROCm is absent.",
+        help=(
+            "Allow CPU fallback for CI/devbox dry validation when ROCm gfx1103/gfx1200 "
+            "is absent (NVIDIA CUDA is always rejected)."
+        ),
     )
     hw_group.add_argument(
         "--dry-run",
@@ -472,21 +716,82 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def resolve_effective_config(args: argparse.Namespace) -> dict[str, Any]:
-    """Resolve smoke-test overrides and concrete defaults."""
+def resolve_effective_config(
+    args: argparse.Namespace,
+    device_info: DeviceInfo | None = None,
+) -> dict[str, Any]:
+    """Resolve hardware profile defaults, smoke-test overrides, and explicit CLI flags.
+
+    Precedence: explicit CLI flag > ``--smoke-test`` override > hardware profile > ``gfx1103`` baseline.
+    """
+    import dynamic_attention as da
+
     smoke = bool(args.smoke_test)
+    arch = str(getattr(args, "arch", "auto"))
+    requested_profile = str(getattr(args, "profile", "auto"))
+
+    matched_arch_hint: str | None = None
+    if device_info is not None and device_info.matched_arch is not None:
+        matched_arch_hint = device_info.matched_arch
+    elif arch != "auto":
+        matched_arch_hint = arch
+
+    profile = select_hardware_profile(
+        matched_arch=matched_arch_hint,
+        total_memory_bytes=device_info.total_memory_bytes if device_info is not None else None,
+        requested_profile=requested_profile,
+    )
+
     model_id = args.model or (SMOKE_TEST_MODEL_ID if smoke else DEFAULT_MODEL_ID)
-    max_seq_length = args.max_seq_length if args.max_seq_length is not None else (512 if smoke else 1024)
+    max_seq_length = (
+        args.max_seq_length
+        if args.max_seq_length is not None
+        else (512 if smoke else profile["max_seq_length"])
+    )
     max_steps = args.max_steps if args.max_steps is not None else (10 if smoke else -1)
     max_samples = args.max_samples if args.max_samples is not None else (32 if smoke else None)
-    grad_accum = args.grad_accum if args.grad_accum is not None else (4 if smoke else 16)
+    batch_size = args.batch_size if args.batch_size is not None else profile["batch_size"]
+    grad_accum = (
+        args.grad_accum
+        if args.grad_accum is not None
+        else (4 if smoke else profile["grad_accum"])
+    )
+    output_dir = args.output_dir if args.output_dir is not None else profile["output_dir"]
     lora_r = args.lora_r if args.lora_r is not None else (8 if smoke else 16)
     lora_alpha = args.lora_alpha if args.lora_alpha is not None else (16 if smoke else 32)
     logging_steps = args.logging_steps if args.logging_steps is not None else (1 if smoke else 10)
     eval_ratio = 0.0 if smoke else args.eval_ratio
     target_modules = [t.strip() for t in args.target_modules.split(",") if t.strip()]
 
+    cli_pin_memory = getattr(args, "dataloader_pin_memory", None)
+    dataloader_pin_memory = (
+        bool(cli_pin_memory)
+        if cli_pin_memory is not None
+        else bool(profile["dataloader_pin_memory"])
+    )
+    cli_num_workers = getattr(args, "dataloader_num_workers", None)
+    dataloader_num_workers = (
+        int(cli_num_workers)
+        if cli_num_workers is not None
+        else (0 if smoke else int(profile["dataloader_num_workers"]))
+    )
+
+    # When executing on an actual CPU-only DeviceInfo, never pin pages or spawn workers.
+    if device_info is not None and not device_info.is_rocm:
+        dataloader_pin_memory = False
+        dataloader_num_workers = 0
+
+    supported_archs = list(getattr(da, "SUPPORTED_ARCHS", SUPPORTED_ARCHS))
+
     return {
+        "target_arch": getattr(da, "TARGET_ARCH", EXPECTED_TARGET_ARCH),
+        "supported_archs": supported_archs,
+        "arch": arch,
+        "requested_profile": requested_profile,
+        "hardware_profile": profile["profile_name"],
+        "detected_arch": device_info.matched_arch if device_info is not None else None,
+        "detected_vram_gb": device_info.vram_gb if device_info is not None else None,
+        "vram_advisory": profile["vram_advisory"],
         "model_id": model_id,
         "smoke_test": smoke,
         "mode": args.mode,
@@ -500,11 +805,11 @@ def resolve_effective_config(args: argparse.Namespace) -> dict[str, Any]:
         "max_samples": max_samples,
         "eval_ratio": eval_ratio,
         "max_seq_length": max_seq_length,
-        "output_dir": args.output_dir,
+        "output_dir": output_dir,
         "precision": args.precision,
         "epochs": args.epochs,
         "max_steps": max_steps,
-        "batch_size": args.batch_size,
+        "batch_size": batch_size,
         "grad_accum": grad_accum,
         "lr": args.lr,
         "weight_decay": args.weight_decay,
@@ -512,6 +817,8 @@ def resolve_effective_config(args: argparse.Namespace) -> dict[str, Any]:
         "logging_steps": logging_steps,
         "save_steps": args.save_steps,
         "gradient_checkpointing": not args.no_gradient_checkpointing,
+        "dataloader_pin_memory": dataloader_pin_memory,
+        "dataloader_num_workers": dataloader_num_workers,
         "lora_r": lora_r,
         "lora_alpha": lora_alpha,
         "lora_dropout": args.lora_dropout,
@@ -525,7 +832,7 @@ def resolve_effective_config(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def run_training(cfg: dict[str, Any]) -> None:
-    """Execute LoRA fine-tuning with dynamic_attention on AMD Radeon 780M."""
+    """Execute LoRA fine-tuning with dynamic_attention on AMD ROCm (780M / RX 9060 XT)."""
     import dynamic_attention as da
 
     if getattr(da, "TARGET_ARCH", None) != EXPECTED_TARGET_ARCH:
@@ -533,13 +840,19 @@ def run_training(cfg: dict[str, Any]) -> None:
             f"dynamic_attention.TARGET_ARCH is {getattr(da, 'TARGET_ARCH', None)!r}, "
             f"expected {EXPECTED_TARGET_ARCH!r}."
         )
+    supported_archs = tuple(getattr(da, "SUPPORTED_ARCHS", ()))
+    if not set(SUPPORTED_ARCHS).issubset(set(supported_archs)):
+        raise RuntimeError(
+            f"dynamic_attention.SUPPORTED_ARCHS is {supported_archs!r}, "
+            f"expected at least {SUPPORTED_ARCHS!r}."
+        )
 
     try:
         import torch
         from torch.utils.data import Dataset as TorchDataset
     except ImportError as exc:
         raise ImportError(
-            "PyTorch (ROCm build for gfx1103) is required to run training."
+            "PyTorch (ROCm build for gfx1103 / gfx1200) is required to run training."
         ) from exc
 
     try:
@@ -558,20 +871,39 @@ def run_training(cfg: dict[str, Any]) -> None:
             "pip install -e '.[train]'"
         ) from exc
 
-    device_info = detect_rocm_780m(
+    device_info = detect_rocm_device(
         torch,
         device_index=cfg["device_index"],
         allow_cpu=cfg["allow_cpu"],
+        expected_arch=cfg.get("arch", "auto"),
     )
 
+    gpu_label = (
+        "AMD Radeon RX 9060 XT / gfx1200"
+        if device_info.matched_arch == "gfx1200"
+        else ("AMD Radeon 780M / gfx1103" if device_info.matched_arch == "gfx1103" else "CPU / ROCm")
+    )
+    effective_pin_memory = bool(cfg.get("dataloader_pin_memory", False) and device_info.is_rocm)
+    effective_num_workers = int(cfg.get("dataloader_num_workers", 0) if device_info.is_rocm else 0)
+    vram_str = f"{device_info.vram_gb:.2f} GiB" if device_info.vram_gb is not None else "N/A"
+
     print("=" * 72)
-    print("dynamic_attention LoRA Training (AMD Radeon 780M / gfx1103)")
+    print(f"dynamic_attention LoRA Training ({gpu_label})")
     print("=" * 72)
-    print(f"Target Arch   : {da.TARGET_ARCH}")
+    print(f"Target Arch   : {da.TARGET_ARCH} (supported: {', '.join(supported_archs)})")
     print(f"Device        : {device_info.device_str} ({device_info.device_name})")
-    print(f"ROCm HIP      : {device_info.hip_version or 'N/A (CPU mode)'} | gcnArchName={device_info.gcn_arch or 'N/A'}")
+    print(
+        f"ROCm HIP      : {device_info.hip_version or 'N/A (CPU mode)'} | "
+        f"gcnArchName={device_info.gcn_arch or 'N/A'} | VRAM={vram_str}"
+    )
+    print(
+        f"HW Profile    : {cfg.get('hardware_profile', 'gfx1103')} | "
+        f"pin_memory={effective_pin_memory} | num_workers={effective_num_workers}"
+    )
+    if cfg.get("vram_advisory"):
+        print(f"[advisory]    : {cfg['vram_advisory']}")
     print(f"Model         : {cfg['model_id']} (smoke_test={cfg['smoke_test']})")
-    print(f"Attention     : native PyTorch SDPA (attn_implementation='sdpa')")
+    print("Attention     : native PyTorch SDPA (attn_implementation='sdpa')")
     print(f"DA Mode       : mode={cfg['mode']!r}, max_macros={cfg['max_macros']}, namespace={cfg['namespace']!r}")
     print(f"Precision     : {cfg['precision']} | grad_ckpt={cfg['gradient_checkpointing']}")
     print(f"Batch / Accum : {cfg['batch_size']} x {cfg['grad_accum']} | max_seq_len={cfg['max_seq_length']}")
@@ -676,6 +1008,7 @@ def run_training(cfg: dict[str, Any]) -> None:
         mode=cfg["mode"],
         experimental_output_fold=cfg["experimental_output_fold"],
         namespace=cfg["namespace"],
+        target_arch=device_info.matched_arch or da.TARGET_ARCH,
     )
 
     if cfg["gradient_checkpointing"]:
@@ -705,7 +1038,7 @@ def run_training(cfg: dict[str, Any]) -> None:
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
 
-    # 5. Configure UMA-tuned TrainingArguments & Trainer.
+    # 5. Configure hardware-tuned TrainingArguments & Trainer.
     ta_params = set(inspect.signature(TrainingArguments.__init__).parameters)
     ta_kwargs: dict[str, Any] = {
         "output_dir": cfg["output_dir"],
@@ -726,8 +1059,8 @@ def run_training(cfg: dict[str, Any]) -> None:
         "bf16": effective_precision == "bf16" and device_info.is_rocm,
         "fp16": effective_precision == "fp16" and device_info.is_rocm,
         "gradient_checkpointing": cfg["gradient_checkpointing"],
-        "dataloader_pin_memory": False,  # Avoid pinning host pages on UMA 780M.
-        "dataloader_num_workers": 0,
+        "dataloader_pin_memory": effective_pin_memory,
+        "dataloader_num_workers": effective_num_workers,
         "remove_unused_columns": False,
         "report_to": "none",
         "seed": cfg["seed"],
@@ -775,6 +1108,8 @@ def run_training(cfg: dict[str, Any]) -> None:
 
     summary = {
         "target_arch": da.TARGET_ARCH,
+        "supported_archs": list(supported_archs),
+        "hardware_profile": cfg.get("hardware_profile"),
         "device": device_info.__dict__,
         "config": cfg,
         "resolved_target_modules": resolved_targets,
@@ -791,7 +1126,15 @@ def run_training(cfg: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    cfg = resolve_effective_config(args)
+
+    probed_device: DeviceInfo | None = None
+    if args.profile == "auto":
+        probed_device = probe_device_for_dry_run(
+            device_index=args.device_index,
+            expected_arch=args.arch,
+        )
+
+    cfg = resolve_effective_config(args, device_info=probed_device)
 
     if args.dry_run:
         print(json.dumps(cfg, indent=2))

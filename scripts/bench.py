@@ -2,8 +2,9 @@
 """Benchmark base vs dynamic_attention on token/KV-cache reduction, latency, and NIAH recall.
 
 Supports two execution modes:
-1. Real Hugging Face causal LM on AMD Radeon 780M (``gfx1103``) via PyTorch ROCm
-   + native SDPA (``--model microsoft/Phi-3.5-mini-instruct`` or
+1. Real Hugging Face causal LM on AMD Radeon 780M (``gfx1103``) or AMD Radeon
+   RX 9060 XT (``gfx1200``) via PyTorch ROCm + native SDPA
+   (``--model microsoft/Phi-3.5-mini-instruct`` or
    ``--model Qwen/Qwen2.5-1.5B-Instruct``).
 2. Fast zero-download synthetic / CPU smoke benchmark (``--synthetic`` /
    ``--cpu-smoke``) using a tiny local causal SDPA model + whitespace/regex
@@ -13,7 +14,7 @@ Usage:
     # Fast CPU verification (no downloads):
     python3 scripts/bench.py --synthetic
 
-    # Real 780M benchmark:
+    # Real ROCm benchmark (780M gfx1103 or RX 9060 XT gfx1200):
     python3 scripts/bench.py --model microsoft/Phi-3.5-mini-instruct --modes base,mad,safe
 """
 
@@ -150,19 +151,50 @@ def _estimate_kv_cache_kb(
     return total_bytes / 1024.0
 
 
-def _detect_rocm_device(torch_mod: Any, device_index: int, allow_cpu: bool) -> tuple[Any, bool, str]:
-    """Validate ROCm gfx1103 device (rejecting non-ROCm CUDA)."""
-    hip_version = getattr(torch_mod.version, "hip", None)
+def _extract_arch_from_backend(da: Any, backend: str) -> str | None:
+    """Extract canonical supported arch from a backend label like 'pytorch-rocm-sdpa (gfx1200:sramecc-)'."""
+    if not isinstance(backend, str):
+        return None
+    direct = da.match_supported_arch(backend)
+    if direct is not None:
+        return direct
+    match = re.search(r"\(([^()]+)\)\s*$", backend.strip())
+    if match:
+        return da.match_supported_arch(match.group(1))
+    return None
+
+
+def _detect_rocm_device(
+    torch_mod: Any,
+    device_index: int,
+    allow_cpu: bool,
+    expected_arch: str = "auto",
+) -> tuple[Any, bool, str]:
+    """Validate ROCm gfx1103 (780M) or gfx1200 (RX 9060 XT) device (rejecting non-ROCm CUDA)."""
+    import dynamic_attention as da
+
+    supported = tuple(getattr(da, "SUPPORTED_ARCHS", ("gfx1103", "gfx1200")))
+    normalized_expected = expected_arch.strip().lower() if isinstance(expected_arch, str) else ""
+    if normalized_expected not in ("auto", *supported):
+        raise ValueError(
+            f"Unsupported expected_arch {expected_arch!r}. "
+            f"Expected 'auto' or one of {', '.join(supported)}."
+        )
+    allowed_archs = supported if normalized_expected == "auto" else (normalized_expected,)
+
+    hip_version = da._get_hip_version(torch_mod)
     if hip_version is None:
-        if torch_mod.cuda.is_available():
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None and cuda_mod.is_available():
             raise RuntimeError(
                 "Unsupported NVIDIA CUDA runtime detected (torch.version.hip is None). "
-                "dynamic_attention v1 supports AMD Radeon 780M (gfx1103) via PyTorch ROCm ONLY."
+                "dynamic_attention supports AMD Radeon 780M (gfx1103) and RX 9060 XT "
+                "(gfx1200) via PyTorch ROCm ONLY."
             )
         if allow_cpu:
             return torch_mod.device("cpu"), False, "pytorch-cpu-sdpa"
         raise RuntimeError(
-            "PyTorch ROCm (gfx1103) is required for real model benchmarking. "
+            "PyTorch ROCm (gfx1103 / gfx1200) is required for real model benchmarking. "
             "Pass --synthetic for CPU smoke verification or --allow-cpu for CPU HF runs."
         )
 
@@ -171,12 +203,20 @@ def _detect_rocm_device(torch_mod: Any, device_index: int, allow_cpu: bool) -> t
             return torch_mod.device("cpu"), False, "pytorch-cpu-sdpa"
         raise RuntimeError(f"PyTorch ROCm {hip_version} found, but no HIP device is available.")
 
+    device_count = int(torch_mod.cuda.device_count())
+    if device_index < 0 or device_index >= device_count:
+        raise RuntimeError(
+            f"Requested HIP device index {device_index} is out of range "
+            f"(available HIP devices: {device_count})."
+        )
+
     props = torch_mod.cuda.get_device_properties(device_index)
     gcn_arch = str(getattr(props, "gcnArchName", ""))
-    if EXPECTED_TARGET_ARCH not in gcn_arch.lower():
+    matched = da.match_supported_arch(gcn_arch)
+    if matched not in allowed_archs:
         raise RuntimeError(
             f"ROCm device '{getattr(props, 'name', 'unknown')}' has gcnArchName='{gcn_arch}', "
-            f"expected '{EXPECTED_TARGET_ARCH}'."
+            f"expected one of {allowed_archs}."
         )
     return torch_mod.device(f"cuda:{device_index}"), True, f"pytorch-rocm-sdpa ({gcn_arch})"
 
@@ -189,26 +229,36 @@ def _run_synthetic_torch(
     max_macros: int,
     experimental_output_fold: bool,
     device_index: int,
+    expected_arch: str = "auto",
 ) -> tuple[str, list[ModeMetrics]]:
     """Run synthetic benchmark with a tiny local PyTorch SDPA model + KV cache."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
 
-    hip_version = getattr(torch.version, "hip", None)
+    supported = tuple(getattr(da, "SUPPORTED_ARCHS", ("gfx1103", "gfx1200")))
+    normalized_expected = expected_arch.strip().lower() if isinstance(expected_arch, str) else "auto"
+    allowed_archs = supported if normalized_expected == "auto" else (normalized_expected,)
+
+    hip_version = da._get_hip_version(torch)
     use_rocm = False
+    detected_arch: str | None = None
     device = torch.device("cpu")
     backend = "pytorch-cpu-sdpa"
     dtype = torch.float32
 
     if hip_version is not None and torch.cuda.is_available():
-        props = torch.cuda.get_device_properties(device_index)
-        gcn_arch = str(getattr(props, "gcnArchName", ""))
-        if EXPECTED_TARGET_ARCH in gcn_arch.lower():
-            use_rocm = True
-            device = torch.device(f"cuda:{device_index}")
-            backend = f"pytorch-rocm-sdpa ({gcn_arch})"
-            dtype = torch.bfloat16
+        device_count = int(torch.cuda.device_count())
+        if 0 <= device_index < device_count:
+            props = torch.cuda.get_device_properties(device_index)
+            gcn_arch = str(getattr(props, "gcnArchName", ""))
+            matched = da.match_supported_arch(gcn_arch)
+            if matched in allowed_archs:
+                use_rocm = True
+                detected_arch = matched
+                device = torch.device(f"cuda:{device_index}")
+                backend = f"pytorch-rocm-sdpa ({gcn_arch})"
+                dtype = torch.bfloat16
 
     num_layers = 2
     d_model = 64
@@ -292,7 +342,7 @@ def _run_synthetic_torch(
     base_total_ms = 0.0
 
     def _sync() -> None:
-        if use_rocm and getattr(torch.version, "hip", None) is not None:
+        if use_rocm and da._get_hip_version(torch) is not None:
             torch.cuda.synchronize(device)
 
     for mode in modes:
@@ -304,6 +354,7 @@ def _run_synthetic_torch(
                 mode=mode,
                 experimental_output_fold=experimental_output_fold,
                 namespace="apply.iloveattention.true",
+                target_arch=detected_arch or da.TARGET_ARCH,
             )
 
         # Warmup once.
@@ -523,12 +574,19 @@ def _run_hf_model_benchmark(
     device_index: int,
     allow_cpu: bool,
     trust_remote_code: bool,
+    expected_arch: str = "auto",
 ) -> tuple[str, list[ModeMetrics]]:
-    """Run real Hugging Face causal LM benchmark on AMD Radeon 780M (gfx1103) ROCm + SDPA."""
+    """Run real Hugging Face causal LM benchmark on AMD ROCm (780M gfx1103 / RX 9060 XT gfx1200) + SDPA."""
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    device, is_rocm, backend = _detect_rocm_device(torch, device_index, allow_cpu)
+    device, is_rocm, backend = _detect_rocm_device(
+        torch,
+        device_index,
+        allow_cpu,
+        expected_arch=expected_arch,
+    )
+    detected_arch = _extract_arch_from_backend(da, backend)
     effective_precision = "fp32" if (not is_rocm and precision == "fp16") else precision
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[effective_precision]
     dtype_bytes = 2 if dtype in (torch.bfloat16, torch.float16) else 4
@@ -567,7 +625,7 @@ def _run_hf_model_benchmark(
     head_dim = int(getattr(cfg, "head_dim", hidden_size // max(num_heads, 1)))
 
     def _sync() -> None:
-        if is_rocm and getattr(torch.version, "hip", None) is not None:
+        if is_rocm and da._get_hip_version(torch) is not None:
             torch.cuda.synchronize(device)
 
     results: list[ModeMetrics] = []
@@ -582,6 +640,7 @@ def _run_hf_model_benchmark(
                 mode=mode,
                 experimental_output_fold=experimental_output_fold,
                 namespace="apply.iloveattention.true",
+                target_arch=detected_arch or da.TARGET_ARCH,
             )
 
         total_tokens = 0
@@ -713,7 +772,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Benchmark base vs dynamic_attention (mad / safe) on token/KV-cache reduction, "
-            "prefill+decode latency, and needle-in-a-haystack recall."
+            "prefill+decode latency, and needle-in-a-haystack recall for AMD Radeon 780M "
+            "(gfx1103) and AMD Radeon RX 9060 XT (gfx1200) via PyTorch ROCm + native SDPA."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -721,7 +781,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--model",
         type=str,
         default=DEFAULT_MODEL_ID,
-        help="Hugging Face model ID for real 780M benchmarking (ignored with --synthetic).",
+        help=(
+            "Hugging Face model ID for real ROCm (780M gfx1103 / RX 9060 XT gfx1200) "
+            "benchmarking (ignored with --synthetic)."
+        ),
     )
     parser.add_argument(
         "--adapter-path",
@@ -734,7 +797,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cpu-smoke",
         action="store_true",
         dest="synthetic",
-        help="Run fast zero-download synthetic SDPA benchmark on CPU (or 780M if present).",
+        help=(
+            "Run fast zero-download synthetic SDPA benchmark on CPU "
+            "(or AMD Radeon 780M / RX 9060 XT ROCm GPU if present)."
+        ),
     )
     parser.add_argument(
         "--modes",
@@ -778,12 +844,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="bf16",
         help="Model precision for real Hugging Face model runs.",
     )
+    parser.add_argument(
+        "--arch",
+        type=str,
+        choices=["auto", "gfx1103", "gfx1200"],
+        default="auto",
+        help="Required AMD ROCm target architecture ('auto' accepts gfx1103 or gfx1200).",
+    )
     parser.add_argument("--device-index", type=int, default=0, help="ROCm HIP device index.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for NIAH generator.")
     parser.add_argument(
         "--allow-cpu",
         action="store_true",
-        help="Allow CPU execution for real Hugging Face models when ROCm gfx1103 is absent.",
+        help=(
+            "Allow CPU execution for real Hugging Face models when ROCm "
+            "gfx1103/gfx1200 is absent (NVIDIA CUDA is always rejected)."
+        ),
     )
     parser.add_argument(
         "--trust-remote-code",
@@ -816,6 +892,7 @@ def main(argv: list[str] | None = None) -> int:
             f"dynamic_attention.TARGET_ARCH={getattr(da, 'TARGET_ARCH', None)!r}, "
             f"expected {EXPECTED_TARGET_ARCH!r}."
         )
+    supported_archs = tuple(getattr(da, "SUPPORTED_ARCHS", ("gfx1103", "gfx1200")))
 
     samples = generate_niah_samples(
         num_samples=args.num_samples,
@@ -835,6 +912,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_macros=args.max_macros,
                 experimental_output_fold=args.experimental_output_fold,
                 device_index=args.device_index,
+                expected_arch=args.arch,
             )
         except ImportError:
             backend, results = _run_synthetic_pure_python(
@@ -860,11 +938,20 @@ def main(argv: list[str] | None = None) -> int:
             device_index=args.device_index,
             allow_cpu=args.allow_cpu,
             trust_remote_code=args.trust_remote_code,
+            expected_arch=args.arch,
         )
         model_label = args.model
 
+    detected_arch = _extract_arch_from_backend(da, backend)
+    if detected_arch == "gfx1200":
+        banner_gpu = "AMD Radeon RX 9060 XT / gfx1200"
+    elif detected_arch == "gfx1103":
+        banner_gpu = "AMD Radeon 780M / gfx1103"
+    else:
+        banner_gpu = "AMD ROCm 780M gfx1103 / RX 9060 XT gfx1200"
+
     print("=" * 88)
-    print("dynamic_attention Benchmark (AMD Radeon 780M / gfx1103 | Native SDPA)")
+    print(f"dynamic_attention Benchmark ({banner_gpu} | Native SDPA)")
     print("=" * 88)
     print(
         f"Model: {model_label} | Backend: {backend} | "
@@ -879,6 +966,8 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "target_arch": da.TARGET_ARCH,
+            "supported_archs": list(supported_archs),
+            "detected_arch": detected_arch,
             "model": model_label,
             "adapter_path": args.adapter_path,
             "synthetic": bool(args.synthetic),

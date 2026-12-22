@@ -1,9 +1,9 @@
 """Phase 2 stub for visual patch and gradient delta encoding.
 
 v1 of ``dynamic_attention`` focuses strictly on deterministic text macro
-compression for AMD Radeon 780M (``gfx1103``) via PyTorch ROCm and native
-``sdpa``. Visual patch/gradient delta encoding for image and video streams is
-reserved for Phase 2.
+compression for AMD Radeon 780M (``gfx1103``) and AMD Radeon RX 9060 XT
+(``gfx1200``) via PyTorch ROCm and native ``sdpa``. Visual patch/gradient
+delta encoding for image and video streams is reserved for Phase 2.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ class VisualDeltaConfig:
     gradient_threshold: float = 0.05
     temporal_window: int = 4
     target_arch: str = "gfx1103"
+    supported_archs: tuple[str, ...] = ("gfx1103", "gfx1200")
 
 
 class VisualDeltaCodec:

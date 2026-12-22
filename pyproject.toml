@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dynamic_attention"
 version = "0.1.0"
-description = "D-MAC / LZA macro-based sequence and KV-cache compression targeting AMD Radeon 780M (gfx1103) via PyTorch ROCm + native SDPA."
+description = "D-MAC / LZA macro-based sequence and KV-cache compression targeting AMD Radeon 780M (gfx1103) and AMD Radeon RX 9060 XT (gfx1200) via PyTorch ROCm + native SDPA."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -19,6 +19,9 @@ keywords = [
     "macros",
     "rocm",
     "gfx1103",
+    "gfx1200",
+    "rdna3",
+    "rdna4",
     "sdpa",
 ]
 classifiers = [
@@ -36,8 +39,9 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-# Install PyTorch ROCm for AMD Radeon 780M (gfx1103) separately from the
-# official PyTorch ROCm wheel index (e.g. --index-url https://download.pytorch.org/whl/rocm6.2).
+# Install PyTorch ROCm separately from the official PyTorch ROCm wheel index:
+# - AMD Radeon 780M (gfx1103, RDNA 3 UMA): ROCm 6.2+ (e.g. --index-url https://download.pytorch.org/whl/rocm6.2)
+# - AMD Radeon RX 9060 XT (gfx1200, RDNA 4 / Navi 44, 8 GB / 16 GB GDDR6): ROCm 7.0.2+ (ROCm 7.2+ recommended for 16 GB VRAM stability)
 rocm = [
     "transformers>=4.45.0",
     "peft>=0.13.0",
