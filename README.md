@@ -305,6 +305,22 @@ python3 scripts/bench.py --arch gfx1200 --model microsoft/Phi-3.5-mini-instruct
 python3 scripts/bench.py --synthetic
 ```
 
+### Real-world logs and code (`scripts/bench_real_logs.py`)
+
+The tables above use perfectly repetitive synthetic haystacks. `bench_real_logs.py` tests messy text instead: it cuts windows from a real file (`--log-file`, a journalctl/build log, or a directory used as a multi-file code dump), hides one error code or function name in each window, and reports tokens, KV cache, prefill/decode latency, hidden-needle recall and whether compression was lossless.
+
+```bash
+# CPU only, no model: compression + lossless check
+python3 scripts/bench_real_logs.py --builtin journal --compression-only
+
+# Real run on your own log (RX 9060 XT / 780M)
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  python3 scripts/bench_real_logs.py --log-file ./build.log --arch gfx1200 \
+  --adapter-path imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct
+```
+
+Expect much smaller savings than on the synthetic tests. CPU-only runs on messy data gave roughly 34-49% fewer tokens on varied system logs, 36-42% on build output and only 2-6% on source code. These are regex-token counts, not measured on a GPU.
+
 ## Running Tests
 
 ```bash

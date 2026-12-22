@@ -82,3 +82,4 @@ AMD Radeon RX 9060 XT (`gfx1200`, 16 GB), PyTorch ROCm 7.16, native SDPA, base `
 - NIAH recall of 100% is on the synthetic benchmark (8 samples per test), not a general long-context guarantee.
 - Benchmarks come from a single GPU; the Radeon 780M (`gfx1103`) is supported by the code but was not benchmarked here.
 - Requires the resized tokenizer and `resize_token_embeddings(len(tokenizer))` before loading the adapter.
+- If loading fails with an unexpected `astra_config` argument, upgrade `peft` (the adapter was saved with peft 0.22.0) or delete the `astra_config` key from `adapter_config.json`.
