@@ -89,6 +89,18 @@ class DeviceInfo:
     profile_name: str | None = None
 
 
+
+def _transformers_supports_dtype_kwarg() -> bool:
+    """``dtype=`` replaced the deprecated ``torch_dtype=`` in transformers >= 4.56."""
+    import transformers
+
+    try:
+        major, minor = (int(p) for p in transformers.__version__.split(".")[:2])
+    except ValueError:
+        return True
+    return (major, minor) >= (4, 56)
+
+
 def select_hardware_profile(
     matched_arch: str | None,
     total_memory_bytes: int | None = None,
@@ -989,8 +1001,7 @@ def run_training(cfg: dict[str, Any]) -> None:
         }
 
     # 3. Load base model strictly with native PyTorch SDPA (zero kernel stacking).
-    from_pretrained_sig = inspect.signature(AutoModelForCausalLM.from_pretrained)
-    dtype_kwarg = "dtype" if "dtype" in from_pretrained_sig.parameters else "torch_dtype"
+    dtype_kwarg = "dtype" if _transformers_supports_dtype_kwarg() else "torch_dtype"
     load_kwargs: dict[str, Any] = {
         "attn_implementation": "sdpa",
         "low_cpu_mem_usage": True,

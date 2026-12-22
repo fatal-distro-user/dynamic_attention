@@ -21,7 +21,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import math
 import random
@@ -68,6 +67,18 @@ class ModeMetrics:
     speedup_vs_base: float
     niah_recall_accuracy: float
     niah_hits: int
+
+
+
+def _transformers_supports_dtype_kwarg() -> bool:
+    """``dtype=`` replaced the deprecated ``torch_dtype=`` in transformers >= 4.56."""
+    import transformers
+
+    try:
+        major, minor = (int(p) for p in transformers.__version__.split(".")[:2])
+    except ValueError:
+        return True
+    return (major, minor) >= (4, 56)
 
 
 def generate_niah_samples(
@@ -598,8 +609,7 @@ def _run_hf_model_benchmark(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    from_pretrained_sig = inspect.signature(AutoModelForCausalLM.from_pretrained)
-    dtype_kwarg = "dtype" if "dtype" in from_pretrained_sig.parameters else "torch_dtype"
+    dtype_kwarg = "dtype" if _transformers_supports_dtype_kwarg() else "torch_dtype"
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
         attn_implementation="sdpa",

@@ -1,6 +1,90 @@
+<div align="center">
+
 # `dynamic_attention`
 
-Macro-based sequence and KV-cache compression (D-MAC / LZA style) built specifically for **AMD Radeon 780M (`gfx1103`, RDNA 3 UMA)** and **AMD Radeon RX 9060 XT (`gfx1200`, RDNA 4 / Navi 44, discrete GDDR6 8 GB / 16 GB)** using **PyTorch ROCm** and **native PyTorch SDPA**.
+**Macro-based sequence & KV-cache compression for AMD GPUs — ~94–96% smaller KV cache on repetitive long contexts.**
+
+[![Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-iloveattention--macros--v1-yellow)](https://huggingface.co/datasets/hiimreaLLYBOREDllm/iloveattention-macros-v1)
+[![LoRA](https://img.shields.io/badge/%F0%9F%A4%97%20LoRA-iloveattention--lora--phi--3.5--mini-orange)](https://huggingface.co/imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![ROCm](https://img.shields.io/badge/AMD%20ROCm-gfx1103%20%7C%20gfx1200-red)
+![License](https://img.shields.io/badge/license-MIT-green)
+
+</div>
+
+| Resource | Link |
+|---|---|
+| Code | https://github.com/fatal-distro-user/dynamic_attention |
+| Dataset (`hiimreaLLYBOREDllm`) | https://huggingface.co/datasets/hiimreaLLYBOREDllm/iloveattention-macros-v1 |
+| LoRA adapter (`imaquantinizer`) | https://huggingface.co/imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct |
+
+Built for **AMD Radeon 780M (`gfx1103`, RDNA 3 UMA)** and **AMD Radeon RX 9060 XT (`gfx1200`, RDNA 4, 16 GB GDDR6)** using **PyTorch ROCm** and **native PyTorch SDPA**.
+
+## How it works
+
+Repeated spans are folded into 0-indexed macro tokens with a streaming LZW/BPE-style compressor: the first occurrence becomes `<DEF_k> ... <END_DEF_k>`, every later occurrence becomes `<SYM_k>`. A shorter prompt means a proportionally smaller KV cache and faster prefill. With `experimental_output_fold=True`, generated macro output is streamed back through `decompress_stream` into plain text. Round-trips are lossless.
+
+## Benchmarks — RX 9060 XT (`gfx1200`), real hardware
+
+PyTorch ROCm 7.16, native SDPA, `microsoft/Phi-3.5-mini-instruct` + [`imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct`](https://huggingface.co/imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct).
+
+### Test 1 — `haystack_lines=64, decode=16, samples=8`
+
+| Mode | Prompt Toks | KV Red. (%) | KV Cache (KiB) | Prefill (ms) | Decode (ms) | Total (ms) | Speedup | NIAH Recall |
+| ---- | ----------- | ----------- | -------------- | ------------ | ----------- | ---------- | ------- | ----------- |
+| base | 3634.0      | +0.0%       | 1395456.0      | 1562.36      | 605.63      | 2167.99    | 1.00x   | 100.0% (8/8) |
+| mad  | 210.5       | +94.2%      | 80832.0        | 118.68       | 515.00      | 633.68     | 3.42x   | 100.0% (8/8) |
+| safe | 210.5       | +94.2%      | 80832.0        | 117.75       | 511.06      | 628.81     | 3.45x   | 100.0% (8/8) |
+
+### Test 2 — `haystack_lines=128, decode=64, samples=8`
+
+| Mode | Prompt Toks | KV Red. (%) | KV Cache (KiB) | Prefill (ms) | Decode (ms) | Total (ms) | Speedup | NIAH Recall |
+| ---- | ----------- | ----------- | -------------- | ------------ | ----------- | ---------- | ------- | ----------- |
+| base | 7234.0      | +0.0%       | 2777856.0      | 3400.89      | 834.96      | 4235.85    | 1.00x   | 100.0% (8/8) |
+| mad  | 294.6       | +95.9%      | 113136.0       | 172.39       | 716.19      | 888.58     | 4.77x   | 100.0% (8/8) |
+| safe | 296.4       | +95.9%      | 113808.0       | 171.74       | 714.03      | 885.76     | 4.78x   | 100.0% (8/8) |
+
+> At `haystack_lines=256` the uncompressed `base` run hit OOM on 16 GiB VRAM (`HIPCachingAllocator` ran out during the `base` forward pass). `haystack_lines=128` succeeded with `base` close to the VRAM ceiling.
+
+Run command:
+
+```bash
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  python3 scripts/bench.py --arch gfx1200 --model microsoft/Phi-3.5-mini-instruct \
+  --adapter-path imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct \
+  --haystack-lines 128 --max-new-tokens 64 --num-samples 8
+```
+
+## Quickstart: load the LoRA adapter
+
+Load the tokenizer from the adapter repo and resize embeddings *before* `PeftModel.from_pretrained`.
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import PeftModel
+
+BASE = "microsoft/Phi-3.5-mini-instruct"
+ADAPTER = "imaquantinizer/iloveattention-lora-phi-3.5-mini-instruct"
+
+# Tokenizer MUST come from the adapter repo (it contains <DEF_k>/<END_DEF_k>/<SYM_k>).
+tokenizer = AutoTokenizer.from_pretrained(ADAPTER)
+model = AutoModelForCausalLM.from_pretrained(
+    BASE, dtype=torch.bfloat16, attn_implementation="sdpa", device_map={"": 0}
+)
+# Resize BEFORE loading the adapter so embedding shapes match.
+model.resize_token_embeddings(len(tokenizer))
+model = PeftModel.from_pretrained(model, ADAPTER)
+
+import dynamic_attention as da   # pip install git+https://github.com/fatal-distro-user/dynamic_attention
+model = da.apply(model, mode="mad", experimental_output_fold=False,
+                 namespace="apply.iloveattention.true")
+
+prompt = da.compress(long_text, mode="mad")          # fold repeated spans into <DEF_k>/<SYM_k>
+inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+out = model.generate(**inputs, max_new_tokens=64)
+print(tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True))
+```
 
 ## Architecture Overview
 
@@ -43,7 +127,7 @@ Explicitly out of scope in v1:
 - No Intel XPU support.
 - No `flash_attn` dependency or fallback.
 - No kernel-stacking or wrapping on top of other attention kernels.
-- No Google Colab setup or workflows.
+- The library itself is ROCm-only. `notebooks/train_colab.ipynb` is a standalone CUDA training helper and does not touch library code.
 
 ## Installation
 
